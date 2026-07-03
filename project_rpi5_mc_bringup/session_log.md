@@ -119,6 +119,48 @@ fc_ros 소스는 이 저장소에 없으므로(RPi/도커 이미지 내), 아래
       상태 전이 로그, setpoint 스트림(`ros2 topic hz`, NaN 여부) 확인 후
       비행 재시도
 
+## 2026-07-03 (2) — 쿼드 직선 검증 경로 (ETA3 배제, 이륙고도 10 m)
+
+증명 비행을 위해 planner 요인을 완전히 배제하는 최소 구성.
+
+### 추가된 코드
+
+- `vtol_sim/path_planning/straight_line_planner.py` — `StraightLinePlanner`
+  - WP 간 3D 직선 + ds 간격 샘플링, curvature=0, NR/최적화 없음
+    (RPi5에서 계획시간 ~1 ms — 기존 47초 무출력 구간 소멸)
+  - s는 3D 호 길이 → 수직 상승 WP도 유효, np.gradient NaN 구조적 불가
+  - 시뮬레이터 등록명: `--planner straight`
+  - 테스트: `tests/test_straight_line_planner.py`
+
+### RPi(fc_ros) 적용 절차 — 쿼드 검증 비행
+
+1. **planner 교체**: `straight_line_planner.py`를 fc_ros의 planner 모듈
+   위치(eta3 포팅본 옆)에 복사하고 import 경로만 맞춘다.
+   offboard_node에서:
+   ```python
+   # from ... import Eta3ClothoidPlannerV3      ← 주석 처리
+   from ....straight_line_planner import StraightLinePlanner
+   self.planner = StraightLinePlanner(ds=1.0)   # 기존 Eta3...(...) 대체
+   ```
+2. **이륙고도 10 m 일치** (지난 비행은 3 m에서 멈춤):
+   - CommandTOL(이륙 명령) altitude = **10.0**
+   - CLIMBING 완료 판정 임계 = **9.5 m** (마진 0.5), 판정 소스는
+     `mavros/global_position/rel_alt` (local z는 ±1.3 m 드리프트 실측)
+3. **WP 목록** (`[N, E, h(+up)]`, h는 이륙점 기준 상대고도):
+   - 첫 WP = `[0.0, 0.0, 10.0]` — 이륙 완료 지점. **지면 WP([0,0,0])나
+     수직상승 WP를 planner에 넣지 않는다** (상승은 CommandTOL 담당).
+   - 이후 순항 WP 전부 h=10.0 유지. 검증용 예:
+     `[0,0,10] → [30,0,10] → [30,20,10]` (전방 30 m, 우측 20 m)
+4. **launch**:
+   ```bash
+   PYTHONUNBUFFERED=1 ros2 launch fc_ros phase2.launch.py vehicle_type:=mc
+   ```
+5. **비행 전 지상 확인** (프로펠러 제거):
+   - offboard_node 시작 즉시 planning 로그가 보이는지 (버퍼링 해소 확인)
+   - `ros2 topic echo /mavros/setpoint_raw/local` 등 setpoint 토픽에
+     NaN이 없는지, `ros2 topic hz`로 스트림 주기(≥10 Hz) 확인
+   - ARM ack → 2 s → CommandTOL(10 m) ack 확인 로그가 찍히는지
+
 ### 판단 근거 요약 (한 줄)
 
 **offboard가 안 걸린 진범은 "천이고도 WP(이륙점 수직 상방) → 중복
