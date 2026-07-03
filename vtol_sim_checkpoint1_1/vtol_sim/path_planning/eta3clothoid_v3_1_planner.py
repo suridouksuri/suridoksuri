@@ -12,6 +12,19 @@ v3.1 → v3.2 핵심 변경:
     - NR 잔차가 커도 path는 매끈 + 모든 WP 정확 통과
   • 잔차 가중치 균형 개선: mean_chord 대신 헤딩에 별도 가중치 w_head
   • NR 위치 잔차가 큰 경우(특정 임계값 초과) 자동 경고 출력
+
+v3.2 → v3.3 핵심 변경 (CHANGES_v3_3.md 참조):
+  • [BUGFIX] 2D 퇴화 WP(같은 수평 위치, 고도만 다른 WP — 예: 이륙점 수직
+    상방의 천이고도 WP)가 입력되면 경로 시작에 s가 동일한 중복점이 생기고,
+    하류에서 np.gradient(f, s) 계산 시 divide-by-zero → NaN 궤적이 되어
+    FC가 setpoint를 전부 거부하는 문제 수정.
+    - 연속한 2D 중복 WP는 병합(고도는 나중 WP 값 채택)하고 경고 출력.
+      수직 상승 구간은 2D planner가 표현할 수 없으므로 상위 상태기계
+      (이륙/천이 로직)가 담당해야 한다.
+    - 최종 안전망: 출력 경로의 s를 strictly increasing으로 보장
+      (ds=0 중복점 제거, wp 마크 재매핑).
+  • 경고 print에 flush=True 적용 — ros2 launch 파이프 버퍼링 환경에서도
+    경고가 실시간으로 보이도록.
 """
 from __future__ import annotations
 import time
@@ -317,12 +330,14 @@ class Eta3ClothoidPlannerV3(BasePlanner):
                  nr_tol: float = 1e-5,
                  nr_max_iter: int = 60,
                  end_extension: float = 15.0,
+                 min_wp_chord: float = 0.1,
                  verbose: bool = False):
         self.ds = ds
         self.accel_tol = accel_tol
         self.nr_tol = nr_tol
         self.nr_max_iter = nr_max_iter
         self.end_extension = end_extension
+        self.min_wp_chord = min_wp_chord
         self.verbose = verbose
 
     def plan(self,
@@ -333,6 +348,30 @@ class Eta3ClothoidPlannerV3(BasePlanner):
         wps = np.asarray(waypoints_ned, dtype=float)
         if len(wps) < 2:
             raise ValueError("waypoints는 최소 2개 필요")
+
+        # ── 2D 퇴화 WP 병합 ─────────────────────────────────────────
+        # 같은 수평 위치에 고도만 다른 WP(수직 상승)는 2D clothoid로
+        # 표현할 수 없고, 그대로 두면 s가 같은 중복 경로점이 생겨
+        # 하류 np.gradient에서 NaN이 발생한다. 병합 시 고도는 나중
+        # WP 값을 채택한다(순항 경로는 상승 완료 고도에서 시작).
+        keep = [0]
+        merged: list[int] = []
+        for i in range(1, len(wps)):
+            if np.linalg.norm(wps[i, :2] - wps[keep[-1], :2]) < self.min_wp_chord:
+                wps[keep[-1], 2] = wps[i, 2]
+                merged.append(i)
+            else:
+                keep.append(i)
+        if merged:
+            print(f"[Eta3ClothoidPlannerV3] ⚠ 수평거리 {self.min_wp_chord}m 미만의 "
+                  f"연속 WP {merged}를 직전 WP에 병합했습니다(고도는 나중 값 채택). "
+                  f"수직 상승 구간은 planner가 아닌 이륙/천이 상태기계가 담당해야 합니다.",
+                  flush=True)
+            wps = wps[keep]
+            if len(wps) < 2:
+                raise ValueError(
+                    "2D 퇴화 WP 병합 후 waypoints가 2개 미만입니다. "
+                    "WP 목록이 사실상 한 지점입니다 — 미션 WP를 확인하세요.")
 
         g = float(aircraft_params.get("gravity", 9.81))
         v_cruise = float(aircraft_params["v_cruise"])
@@ -371,7 +410,8 @@ class Eta3ClothoidPlannerV3(BasePlanner):
                 f"[Stage 1] pos_max={pos_res:.3e}m head_max={head_res:.3e}rad")
         if pos_res > 0.5:
             print(f"[Eta3ClothoidPlannerV3] ⚠ NR 위치 잔차 {pos_res:.3f}m가 큽니다. "
-                  f"affine 보정으로 WP 통과는 보장하지만 곡선이 변형될 수 있습니다.")
+                  f"affine 보정으로 WP 통과는 보장하지만 곡선이 변형될 수 있습니다.",
+                  flush=True)
 
         all_pts:   list[np.ndarray] = []
         all_kappa: list[np.ndarray] = []
@@ -433,6 +473,19 @@ class Eta3ClothoidPlannerV3(BasePlanner):
         diffs = np.diff(pts_arr, axis=0)
         s_arr = np.concatenate(
             [[0.0], np.cumsum(np.hypot(diffs[:, 0], diffs[:, 1]))])
+
+        # ── s strictly increasing 보장 (최종 안전망) ─────────────────
+        # ds=0인 중복점이 남아 있으면 하류에서 np.gradient(f, s)가
+        # divide-by-zero → NaN 궤적을 만든다. 중복점을 제거하고
+        # wp 마크는 살아남는 점으로 재매핑한다.
+        keep_mask = np.concatenate([[True], np.diff(s_arr) > 1e-9])
+        if not np.all(keep_mask):
+            old_to_new = np.cumsum(keep_mask) - 1
+            wp_marks = {int(old_to_new[idx]): wi
+                        for idx, wi in wp_marks.items()}
+            pts_arr = pts_arr[keep_mask]
+            kappa_arr = kappa_arr[keep_mask]
+            s_arr = s_arr[keep_mask]
 
         sorted_marks = sorted(
             [(idx, wi) for idx, wi in wp_marks.items() if wi < N_original],
